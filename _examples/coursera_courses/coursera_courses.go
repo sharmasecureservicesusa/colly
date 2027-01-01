@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gocolly/colly/v2"
 )
@@ -38,6 +39,8 @@ func main() {
 		// Cache responses to prevent multiple download of pages
 		// even if the collector is restarted
 		colly.CacheDir("./coursera_cache"),
+		// Cached responses older than the specified duration will be refreshed
+		colly.CacheExpiration(24*time.Hour),
 	)
 
 	// Create another collector to scrape course details
@@ -94,7 +97,7 @@ func main() {
 			svgTitle := strings.Split(el.ChildText("div:nth-child(1) svg title"), " ")
 			lastWord := svgTitle[len(svgTitle)-1]
 			switch lastWord {
-			// svg Title: Available Langauges
+			// svg Title: Available Languages
 			case "languages":
 				course.Language = el.ChildText("div:nth-child(2) > div:nth-child(1)")
 			// svg Title: Mixed/Beginner/Intermediate/Advanced Level

@@ -15,11 +15,11 @@
 package colly
 
 import (
+	"bufio"
 	"crypto/sha1"
 	"encoding/gob"
 	"encoding/hex"
 	"io"
-	"io/ioutil"
 	"math/rand"
 	"net/http"
 	"os"
@@ -40,14 +40,15 @@ type httpBackend struct {
 	lock       *sync.RWMutex
 }
 
-type checkHeadersFunc func(req *http.Request, statusCode int, header http.Header) bool
+type checkResponseHeadersFunc func(req *http.Request, statusCode int, header http.Header) bool
+type checkRequestHeadersFunc func(req *http.Request) bool
 
 // LimitRule provides connection restrictions for domains.
 // Both DomainRegexp and DomainGlob can be used to specify
 // the included domains patterns, but at least one is required.
 // There can be two kind of limitations:
-//  - Parallelism: Set limit for the number of concurrent requests to matching domains
-//  - Delay: Wait specified amount of time between requests (parallelism is 1 in this case)
+//   - Parallelism: Set limit for the number of concurrent requests to matching domains
+//   - Delay: Wait specified amount of time between requests (parallelism is 1 in this case)
 type LimitRule struct {
 	// DomainRegexp is a regular expression to match against domains
 	DomainRegexp string
@@ -61,16 +62,26 @@ type LimitRule struct {
 	Parallelism    int
 	waitChan       chan bool
 	compiledRegexp *regexp.Regexp
-	compiledGlob   glob.Glob
+	compiledGlob   *glob.Pattern
+	lock           sync.Mutex
 }
 
-// Init initializes the private members of LimitRule
+// Init initializes the private members of LimitRule.
+//
+// Init is idempotent: once a LimitRule has been successfully initialized,
+// subsequent calls are no-ops. This makes it safe to share a single
+// *LimitRule across multiple Collectors via Collector.Limit — without this,
+// the second Collector's Limit() call would (a) replace waitChan and
+// orphan the first Collector's already-acquired slots, deadlocking its
+// in-flight requests' defer <-r.waitChan, and (b) race with concurrent
+// Match() reads of compiledRegexp / compiledGlob.
 func (r *LimitRule) Init() error {
-	waitChanSize := 1
-	if r.Parallelism > 1 {
-		waitChanSize = r.Parallelism
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if r.waitChan != nil {
+		return nil
 	}
-	r.waitChan = make(chan bool, waitChanSize)
 	hasPattern := false
 	if r.DomainRegexp != "" {
 		c, err := regexp.Compile(r.DomainRegexp)
@@ -91,11 +102,25 @@ func (r *LimitRule) Init() error {
 	if !hasPattern {
 		return ErrNoPattern
 	}
+	r.waitChan = make(chan bool, max(r.Parallelism, 1))
 	return nil
 }
 
+// Clone returns a shallow copy of the LimitRule containing only its
+// exported fields. Unexported state (waitChan, compiled patterns, lock)
+// is left zero so the returned rule is independent of the original and
+// must be re-initialized via Init before use.
+func (r *LimitRule) Clone() *LimitRule {
+	return &LimitRule{
+		DomainRegexp: r.DomainRegexp,
+		DomainGlob:   r.DomainGlob,
+		Delay:        r.Delay,
+		RandomDelay:  r.RandomDelay,
+		Parallelism:  r.Parallelism,
+	}
+}
+
 func (h *httpBackend) Init(jar http.CookieJar) {
-	rand.Seed(time.Now().UnixNano())
 	h.Client = &http.Client{
 		Jar:     jar,
 		Timeout: 10 * time.Second,
@@ -129,24 +154,38 @@ func (h *httpBackend) GetMatchingRule(domain string) *LimitRule {
 	return nil
 }
 
-func (h *httpBackend) Cache(request *http.Request, bodySize int, checkHeadersFunc checkHeadersFunc, cacheDir string) (*Response, error) {
+func (h *httpBackend) Cache(request *http.Request, bodySize int, checkRequestHeadersFunc checkRequestHeadersFunc, checkResponseHeadersFunc checkResponseHeadersFunc, cacheDir string, cacheExpiration time.Duration) (*Response, error) {
 	if cacheDir == "" || request.Method != "GET" || request.Header.Get("Cache-Control") == "no-cache" {
-		return h.Do(request, bodySize, checkHeadersFunc)
+		return h.Do(request, bodySize, checkRequestHeadersFunc, checkResponseHeadersFunc)
 	}
 	sum := sha1.Sum([]byte(request.URL.String()))
 	hash := hex.EncodeToString(sum[:])
 	dir := path.Join(cacheDir, hash[:2])
 	filename := path.Join(dir, hash)
-	if file, err := os.Open(filename); err == nil {
-		resp := new(Response)
-		err := gob.NewDecoder(file).Decode(resp)
-		file.Close()
-		checkHeadersFunc(request, resp.StatusCode, *resp.Headers)
-		if resp.StatusCode < 500 {
-			return resp, err
+
+	if fileInfo, err := os.Stat(filename); err == nil && cacheExpiration > 0 {
+		if time.Since(fileInfo.ModTime()) > cacheExpiration {
+			_ = os.Remove(filename)
 		}
 	}
-	resp, err := h.Do(request, bodySize, checkHeadersFunc)
+
+	if file, err := os.Open(filename); err == nil {
+		resp := new(Response)
+		derr := gob.NewDecoder(file).Decode(resp)
+		file.Close()
+		if derr == nil && resp.Headers != nil {
+			checkResponseHeadersFunc(request, resp.StatusCode, *resp.Headers)
+			if resp.StatusCode < 500 {
+				return resp, nil
+			}
+		} else {
+			// The cache file is corrupt or truncated (e.g. interrupted
+			// write, disk full, external tampering). Remove it and fall
+			// through to a live fetch instead of panicking.
+			_ = os.Remove(filename)
+		}
+	}
+	resp, err := h.Do(request, bodySize, checkRequestHeadersFunc, checkResponseHeadersFunc)
 	if err != nil || resp.StatusCode >= 500 {
 		return resp, err
 	}
@@ -167,7 +206,7 @@ func (h *httpBackend) Cache(request *http.Request, bodySize int, checkHeadersFun
 	return resp, os.Rename(filename+"~", filename)
 }
 
-func (h *httpBackend) Do(request *http.Request, bodySize int, checkHeadersFunc checkHeadersFunc) (*Response, error) {
+func (h *httpBackend) Do(request *http.Request, bodySize int, checkRequestHeadersFunc checkRequestHeadersFunc, checkResponseHeadersFunc checkResponseHeadersFunc) (*Response, error) {
 	r := h.GetMatchingRule(request.URL.Host)
 	if r != nil {
 		r.waitChan <- true
@@ -180,16 +219,20 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkHeadersFunc c
 			<-r.waitChan
 		}(r)
 	}
-
+	if !checkRequestHeadersFunc(request) {
+		return nil, ErrAbortedBeforeRequest
+	}
 	res, err := h.Client.Do(request)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
+
+	finalRequest := request
 	if res.Request != nil {
-		*request = *res.Request
+		finalRequest = res.Request
 	}
-	if !checkHeadersFunc(request, res.StatusCode, res.Header) {
+	if !checkResponseHeadersFunc(finalRequest, res.StatusCode, res.Header) {
 		// closing res.Body (see defer above) without reading it aborts
 		// the download
 		return nil, ErrAbortedAfterHeaders
@@ -200,14 +243,30 @@ func (h *httpBackend) Do(request *http.Request, bodySize int, checkHeadersFunc c
 		bodyReader = io.LimitReader(bodyReader, int64(bodySize))
 	}
 	contentEncoding := strings.ToLower(res.Header.Get("Content-Encoding"))
-	if !res.Uncompressed && (strings.Contains(contentEncoding, "gzip") || (contentEncoding == "" && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "gzip")) || strings.HasSuffix(strings.ToLower(request.URL.Path), ".xml.gz")) {
-		bodyReader, err = gzip.NewReader(bodyReader)
-		if err != nil {
+	if !res.Uncompressed && (strings.Contains(contentEncoding, "gzip") || (contentEncoding == "" && strings.Contains(strings.ToLower(res.Header.Get("Content-Type")), "gzip")) || (strings.HasSuffix(strings.ToLower(finalRequest.URL.Path), ".xml.gz") && res.StatusCode >= 200 && res.StatusCode < 300)) {
+		// Even if URL contains .xml.gz, it doesn't mean that we get gzip
+		// compressed data back. We might get 404 error page instead,
+		// for example. So check gzip magic bytes.
+		bufReader := bufio.NewReader(bodyReader)
+		bodyReader = bufReader
+		magic, err := bufReader.Peek(2)
+		switch err {
+		case io.EOF:
+			// less than 2 bytes, do nothing
+		case nil:
+			// gzip magic, as specified in RFC 1952
+			if magic[0] == 0x1f && magic[1] == 0x8b {
+				bodyReader, err = gzip.NewReader(bufReader)
+				if err != nil {
+					return nil, err
+				}
+				defer bodyReader.(*gzip.Reader).Close()
+			}
+		default:
 			return nil, err
 		}
-		defer bodyReader.(*gzip.Reader).Close()
 	}
-	body, err := ioutil.ReadAll(bodyReader)
+	body, err := io.ReadAll(bodyReader)
 	if err != nil {
 		return nil, err
 	}

@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-// WebDebugger is a web based debuging frontend for colly
+// WebDebugger is a web based debugging frontend for colly
 type WebDebugger struct {
 	// Address is the address of the web server. It is 127.0.0.1:7676 by default.
 	Address         string
@@ -110,11 +110,18 @@ func (w *WebDebugger) indexHandler(wr http.ResponseWriter, r *http.Request) {
  </div>
 </div>
 <script>
+function eventTpl(summary, meta) {
+  var content = $('<div class="content">').append(
+    $('<div class="summary">').text(summary),
+    $('<div class="meta">').text(meta)
+  );
+  return $('<div class="event">').append(content);
+}
 function curRequestTpl(url, started, collectorId) {
-  return '<div class="event"><div class="content"><div class="summary">' + url + '</div><div class="meta">Collector #' + collectorId + ' - ' + started + "</div></div></div>";
+  return eventTpl(url, 'Collector #' + collectorId + ' - ' + started);
 }
 function requestLogTpl(url, duration, collectorId) {
-  return '<div class="event"><div class="content"><div class="summary">' + url + '</div><div class="meta">Collector #' + collectorId + ' - ' + (duration/1000000000) + "s</div></div></div>";
+  return eventTpl(url, 'Collector #' + collectorId + ' - ' + (duration/1000000000) + 's');
 }
 function fetchStatus() {
   $.getJSON("/status", function(data) {
@@ -147,7 +154,9 @@ func (w *WebDebugger) statusHandler(wr http.ResponseWriter, r *http.Request) {
 	jsonData, err := json.MarshalIndent(w, "", "  ")
 	w.Unlock()
 	if err != nil {
-		panic(err)
+		http.Error(wr, "internal server error", http.StatusInternalServerError)
+		log.Println("Error marshaling status JSON:", err)
+		return
 	}
 	wr.Write(jsonData)
 }

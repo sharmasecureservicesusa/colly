@@ -17,8 +17,12 @@ package colly
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,6 +30,8 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +41,19 @@ import (
 )
 
 var serverIndexResponse = []byte("hello world\n")
+var callbackTestHTML = []byte(`
+<!DOCTYPE html>
+<html>
+<head>
+<title>Callback Test Page</title>
+</head>
+<body>
+<div id="firstElem">First</div>
+<div id="secondElem">Second</div>
+<div id="thirdElem">Third</div>
+</body>
+</html>
+`)
 var robotsFile = `
 User-agent: *
 Allow: /allowed
@@ -42,7 +61,16 @@ Disallow: /disallowed
 Disallow: /allowed*q=
 `
 
-func newTestServer() *httptest.Server {
+const testXML = `<?xml version="1.0" encoding="UTF-8"?>
+<page>
+	<title>Test Page</title>
+	<paragraph type="description">This is a test page</paragraph>
+	<paragraph type="description">This is a test paragraph</paragraph>
+</page>`
+
+const custom404 = `404 not found`
+
+func newUnstartedTestServer() *httptest.Server {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -50,8 +78,18 @@ func newTestServer() *httptest.Server {
 		w.Write(serverIndexResponse)
 	})
 
-	mux.HandleFunc("/html", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/callback_test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(200)
+		w.Write(callbackTestHTML)
+	})
+
+	mux.HandleFunc("/html", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("no-content-type") != "" {
+			w.Header()["Content-Type"] = nil
+		} else {
+			w.Header().Set("Content-Type", "text/html")
+		}
 		w.Write([]byte(`<!DOCTYPE html>
 <html>
 <head>
@@ -68,13 +106,21 @@ func newTestServer() *httptest.Server {
 
 	mux.HandleFunc("/xml", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
-		w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
-<page>
-	<title>Test Page</title>
-	<paragraph type="description">This is a test page</paragraph>
-	<paragraph type="description">This is a test paragraph</paragraph>
-</page>
-		`))
+		w.Write([]byte(testXML))
+	})
+
+	mux.HandleFunc("/test.xml.gz", func(w http.ResponseWriter, r *http.Request) {
+		ww := gzip.NewWriter(w)
+		defer ww.Close()
+		ww.Write([]byte(testXML))
+	})
+
+	mux.HandleFunc("/nonexistent.xml.gz", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, custom404, http.StatusNotFound)
+	})
+
+	mux.HandleFunc("/empty-response.xml.gz", func(w http.ResponseWriter, r *http.Request) {
+		// write nothing
 	})
 
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +146,11 @@ func newTestServer() *httptest.Server {
 	})
 
 	mux.Handle("/redirect", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/redirected/", http.StatusSeeOther)
+		destination := "/redirected/"
+		if d := r.URL.Query().Get("d"); d != "" {
+			destination = d
+		}
+		http.Redirect(w, r, destination, http.StatusSeeOther)
 
 	}))
 
@@ -132,9 +182,28 @@ func newTestServer() *httptest.Server {
 		w.Write([]byte("<p>error</p>"))
 	})
 
+	mux.HandleFunc("/no_content", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	})
+
 	mux.HandleFunc("/user_agent", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		w.Write([]byte(r.Header.Get("User-Agent")))
+	})
+
+	mux.HandleFunc("/host_header", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.Write([]byte(r.Host))
+	})
+
+	mux.HandleFunc("/accept_header", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.Write([]byte(r.Header.Get("Accept")))
+	})
+
+	mux.HandleFunc("/custom_header", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.Write([]byte(r.Header.Get("Test")))
 	})
 
 	mux.HandleFunc("/base", func(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +234,40 @@ func newTestServer() *httptest.Server {
 </body>
 </html>
 		`))
+	})
+
+	mux.HandleFunc("/tabs_and_newlines", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!DOCTYPE html>
+<html>
+<head>
+<title>Test Page</title>
+<base href="/foo	bar/" />
+</head>
+<body>
+<a href="x
+y">link</a>
+</body>
+</html>
+		`))
+	})
+
+	mux.HandleFunc("/foobar/xy", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!DOCTYPE html>
+<html>
+<head>
+<title>Test Page</title>
+</head>
+<body>
+<p>hello</p>
+</body>
+</html>
+		`))
+	})
+
+	mux.HandleFunc("/100%25", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("100 percent"))
 	})
 
 	mux.HandleFunc("/large_binary", func(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +307,22 @@ func newTestServer() *httptest.Server {
 		}
 	})
 
-	return httptest.NewServer(mux)
+	mux.HandleFunc("/sitemap.xml.gz", func(w http.ResponseWriter, r *http.Request) {
+		// Return a 404 HTML page for a non-existent .xml.gz URL.
+		// This simulates the scenario in issue #745 where a server
+		// returns an HTML error page for a missing gzipped sitemap.
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(404)
+		w.Write([]byte(`<!DOCTYPE html><html><body><h1>404 Not Found</h1></body></html>`))
+	})
+
+	return httptest.NewUnstartedServer(mux)
+}
+
+func newTestServer() *httptest.Server {
+	srv := newUnstartedTestServer()
+	srv.Start()
+	return srv
 }
 
 var newCollectorTests = map[string]func(*testing.T){
@@ -318,6 +436,19 @@ var newCollectorTests = map[string]func(*testing.T){
 			}
 		}
 	},
+	"CacheExpiration": func(t *testing.T) {
+		for _, d := range []time.Duration{
+			5 * time.Second,
+			10 * time.Minute,
+			0,
+		} {
+			c := NewCollector(CacheExpiration(d))
+
+			if got, want := c.CacheExpiration, d; got != want {
+				t.Fatalf("c.CacheExpiration = %v, want %v", got, want)
+			}
+		}
+	},
 	"IgnoreRobotsTxt": func(t *testing.T) {
 		c := NewCollector(IgnoreRobotsTxt())
 
@@ -367,6 +498,39 @@ var newCollectorTests = map[string]func(*testing.T){
 			t.Fatal("c.Async = false, want true")
 		}
 	},
+}
+
+func TestNoAcceptHeader(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	var receivedHeader string
+	// checks if Accept is enabled by default
+	func() {
+		c := NewCollector()
+		c.OnResponse(func(resp *Response) {
+			receivedHeader = string(resp.Body)
+		})
+		c.Visit(ts.URL + "/accept_header")
+		if receivedHeader != "*/*" {
+			t.Errorf("default Accept header isn't */*. got: %v", receivedHeader)
+		}
+	}()
+
+	// checks if Accept can be disabled
+	func() {
+		c := NewCollector()
+		c.OnRequest(func(r *Request) {
+			r.Headers.Del("Accept")
+		})
+		c.OnResponse(func(resp *Response) {
+			receivedHeader = string(resp.Body)
+		})
+		c.Visit(ts.URL + "/accept_header")
+		if receivedHeader != "" {
+			t.Errorf("failed to pass request with no Accept header. got: %v", receivedHeader)
+		}
+	}()
 }
 
 func TestNewCollector(t *testing.T) {
@@ -428,6 +592,35 @@ func TestCollectorVisit(t *testing.T) {
 
 	if !onScrapedCalled {
 		t.Error("Failed to call OnScraped callback")
+	}
+}
+
+func TestCollectorVisitNoContent(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+
+	onResponseCalled := false
+	onErrorCalled := false
+
+	c.OnResponse(func(r *Response) {
+		onResponseCalled = true
+		if r.StatusCode != 204 {
+			t.Errorf("Wrong response code: %d", r.StatusCode)
+		}
+	})
+	c.OnError(func(r *Response, err error) {
+		onErrorCalled = true
+	})
+
+	c.Visit(ts.URL + "/no_content")
+
+	if onErrorCalled {
+		t.Error("OnError called for 204 No Content response")
+	}
+	if !onResponseCalled {
+		t.Error("OnResponse not called for 204 No Content response")
 	}
 }
 
@@ -534,6 +727,34 @@ func TestCollectorOnHTML(t *testing.T) {
 	}
 }
 
+func TestCollectorContentSniffing(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+
+	htmlCallbackCalled := false
+
+	c.OnResponse(func(r *Response) {
+		if (*r.Headers)["Content-Type"] != nil {
+			t.Error("Content-Type unexpectedly not nil")
+		}
+	})
+
+	c.OnHTML("html", func(e *HTMLElement) {
+		htmlCallbackCalled = true
+	})
+
+	err := c.Visit(ts.URL + "/html?no-content-type=yes")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !htmlCallbackCalled {
+		t.Error("OnHTML was not called")
+	}
+}
+
 func TestCollectorURLRevisit(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
@@ -629,6 +850,89 @@ func TestCollectorURLRevisitCheck(t *testing.T) {
 	if visited != true {
 		t.Error("Expected URL to have been visited")
 	}
+
+	errorTestCases := []struct {
+		Path             string
+		DestinationError string
+	}{
+		{"/", "/"},
+		{"/redirect?d=/", "/"},
+		// now that /redirect?d=/ itself is recorded as visited,
+		// it's now returned in error
+		{"/redirect?d=/", "/redirect?d=/"},
+		{"/redirect?d=/redirect%3Fd%3D/", "/redirect?d=/"},
+		{"/redirect?d=/redirect%3Fd%3D/", "/redirect?d=/redirect%3Fd%3D/"},
+		{"/redirect?d=/redirect%3Fd%3D/&foo=bar", "/redirect?d=/"},
+	}
+
+	for i, testCase := range errorTestCases {
+		err := c.Visit(ts.URL + testCase.Path)
+		if testCase.DestinationError == "" {
+			if err != nil {
+				t.Errorf("got unexpected error in test %d: %q", i, err)
+			}
+		} else {
+			var ave *AlreadyVisitedError
+			if !errors.As(err, &ave) {
+				t.Errorf("err=%q returned when trying to revisit, expected AlreadyVisitedError", err)
+			} else {
+				if got, want := ave.Destination.String(), ts.URL+testCase.DestinationError; got != want {
+					t.Errorf("wrong destination in AlreadyVisitedError in test %d, got=%q want=%q", i, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestSetCookieRedirect(t *testing.T) {
+	type middleware = func(http.Handler) http.Handler
+	for _, m := range []middleware{
+		requireSessionCookieSimple,
+		requireSessionCookieAuthPage,
+	} {
+		t.Run("", func(t *testing.T) {
+			ts := newUnstartedTestServer()
+			ts.Config.Handler = m(ts.Config.Handler)
+			ts.Start()
+			defer ts.Close()
+			c := NewCollector()
+			c.OnResponse(func(r *Response) {
+				if got, want := r.Body, serverIndexResponse; !bytes.Equal(got, want) {
+					t.Errorf("bad response body got=%q want=%q", got, want)
+				}
+				if got, want := r.StatusCode, http.StatusOK; got != want {
+					t.Errorf("bad response code got=%d want=%d", got, want)
+				}
+			})
+			if err := c.Visit(ts.URL); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSetCookieComplexRedirectCycle(t *testing.T) {
+	// server2 -> server1 -(set cookie)-> server1
+	ts1 := newUnstartedTestServer()
+	ts1.Config.Handler = requireSessionCookieSimple(ts1.Config.Handler)
+	ts1.Start()
+	defer ts1.Close()
+
+	ts2 := httptest.NewServer(http.RedirectHandler(ts1.URL, http.StatusMovedPermanently))
+	defer ts2.Close()
+
+	c := NewCollector()
+	c.OnResponse(func(r *Response) {
+		if got, want := r.Body, serverIndexResponse; !bytes.Equal(got, want) {
+			t.Errorf("bad response body got=%q want=%q", got, want)
+		}
+		if got, want := r.StatusCode, http.StatusOK; got != want {
+			t.Errorf("bad response code got=%d want=%d", got, want)
+		}
+	})
+	if err := c.Visit(ts2.URL); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCollectorPostURLRevisitCheck(t *testing.T) {
@@ -688,7 +992,7 @@ func TestCollectorPostURLRevisitCheck(t *testing.T) {
 	}
 }
 
-// TestCollectorURLRevisitDisallowed ensures that disallowed URL is not considered visited.
+// TestCollectorURLRevisitDomainDisallowed ensures that disallowed URL is not considered visited.
 func TestCollectorURLRevisitDomainDisallowed(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
@@ -804,6 +1108,36 @@ func TestRedirect(t *testing.T) {
 	c.Visit(ts.URL + "/redirect")
 }
 
+func TestIssue594(t *testing.T) {
+	// This is a regression test for a data race bug. There's no
+	// assertions because it's meant to be used with race detector
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+	// if timeout is set, this bug is not triggered
+	c.SetClient(&http.Client{Timeout: 0 * time.Second})
+
+	c.Visit(ts.URL)
+}
+
+func TestRedirectWithDisallowedURLs(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+	c.DisallowedURLFilters = []*regexp.Regexp{regexp.MustCompile(ts.URL + "/redirected/test")}
+	c.OnHTML("a[href]", func(e *HTMLElement) {
+		u := e.Request.AbsoluteURL(e.Attr("href"))
+		err := c.Visit(u)
+		if !errors.Is(err, ErrForbiddenURL) {
+			t.Error("URL should have been forbidden: " + u)
+		}
+	})
+
+	c.Visit(ts.URL + "/redirect")
+}
+
 func TestBaseTag(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
@@ -850,6 +1184,71 @@ func TestBaseTagRelative(t *testing.T) {
 		}
 	})
 	c2.Visit(ts.URL + "/base_relative")
+}
+
+func TestTabsAndNewlines(t *testing.T) {
+	// this test might look odd, but see step 3 of
+	// https://url.spec.whatwg.org/#concept-basic-url-parser
+
+	ts := newTestServer()
+	defer ts.Close()
+
+	visited := map[string]struct{}{}
+	expected := map[string]struct{}{
+		"/tabs_and_newlines": {},
+		"/foobar/xy":         {},
+	}
+
+	c := NewCollector()
+	c.OnResponse(func(res *Response) {
+		visited[res.Request.URL.EscapedPath()] = struct{}{}
+	})
+	c.OnHTML("a[href]", func(e *HTMLElement) {
+		if err := e.Request.Visit(e.Attr("href")); err != nil {
+			t.Errorf("visit failed: %v", err)
+		}
+	})
+
+	if err := c.Visit(ts.URL + "/tabs_and_newlines"); err != nil {
+		t.Errorf("visit failed: %v", err)
+	}
+
+	if !reflect.DeepEqual(visited, expected) {
+		t.Errorf("visited=%v expected=%v", visited, expected)
+	}
+}
+
+func TestLonePercent(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	var visitedPath string
+
+	c := NewCollector()
+	c.OnResponse(func(res *Response) {
+		visitedPath = res.Request.URL.RequestURI()
+	})
+	if err := c.Visit(ts.URL + "/100%"); err != nil {
+		t.Errorf("visit failed: %v", err)
+	}
+	// Automatic encoding is not really correct: browsers
+	// would send bare percent here. However, Go net/http
+	// cannot send such requests due to
+	// https://github.com/golang/go/issues/29808. So we have two
+	// alternatives really: return an error when attempting
+	// to fetch such URLs, or at least try the encoded variant.
+	// This test checks that the latter is attempted.
+	if got, want := visitedPath, "/100%25"; got != want {
+		t.Errorf("got=%q want=%q", got, want)
+	}
+	// invalid URL escape in query component is not a problem,
+	// but check it anyway
+	if err := c.Visit(ts.URL + "/?a=100%zz"); err != nil {
+		t.Errorf("visit failed: %v", err)
+	}
+	if got, want := visitedPath, "/?a=100%zz"; got != want {
+		t.Errorf("got=%q want=%q", got, want)
+	}
 }
 
 func TestCollectorCookies(t *testing.T) {
@@ -982,7 +1381,7 @@ func TestEnvSettings(t *testing.T) {
 func TestUserAgent(t *testing.T) {
 	const exampleUserAgent1 = "Example/1.0"
 	const exampleUserAgent2 = "Example/2.0"
-	const defaultUserAgent = "colly - https://github.com/gocolly/colly/v2"
+	const defaultUserAgent = "colly - https://github.com/gocolly/colly"
 
 	ts := newTestServer()
 	defer ts.Close()
@@ -1055,6 +1454,41 @@ func TestUserAgent(t *testing.T) {
 		c.Request("GET", ts.URL+"/user_agent", nil, nil, hdr)
 		if got, want := receivedUserAgent, exampleUserAgent2; got != want {
 			t.Errorf("mismatched User-Agent (hdr with UA): got=%q want=%q", got, want)
+		}
+	}()
+}
+
+func TestHeaders(t *testing.T) {
+	const exampleHostHeader = "example.com"
+	const exampleTestHeader = "Testing"
+
+	ts := newTestServer()
+	defer ts.Close()
+
+	var receivedHeader string
+
+	func() {
+		c := NewCollector(
+			Headers(map[string]string{"Host": exampleHostHeader}),
+		)
+		c.OnResponse(func(resp *Response) {
+			receivedHeader = string(resp.Body)
+		})
+		c.Visit(ts.URL + "/host_header")
+		if got, want := receivedHeader, exampleHostHeader; got != want {
+			t.Errorf("mismatched Host header: got=%q want=%q", got, want)
+		}
+	}()
+	func() {
+		c := NewCollector(
+			Headers(map[string]string{"Test": exampleTestHeader}),
+		)
+		c.OnResponse(func(resp *Response) {
+			receivedHeader = string(resp.Body)
+		})
+		c.Visit(ts.URL + "/custom_header")
+		if got, want := receivedHeader, exampleTestHeader; got != want {
+			t.Errorf("mismatched custom header: got=%q want=%q", got, want)
 		}
 	}()
 }
@@ -1173,7 +1607,7 @@ func TestCollectorOnXMLWithHtml(t *testing.T) {
 	}
 }
 
-func TestCollectorOnXMLWithXML(t *testing.T) {
+func testCollectorOnXMLWithXML(t *testing.T, path string) {
 	ts := newTestServer()
 	defer ts.Close()
 
@@ -1206,7 +1640,7 @@ func TestCollectorOnXMLWithXML(t *testing.T) {
 		}
 	})
 
-	c.Visit(ts.URL + "/xml")
+	c.Visit(ts.URL + path)
 
 	if !titleCallbackCalled {
 		t.Error("Failed to call OnXML callback for <title> tag")
@@ -1214,6 +1648,72 @@ func TestCollectorOnXMLWithXML(t *testing.T) {
 
 	if paragraphCallbackCount != 2 {
 		t.Error("Failed to find all <paragraph> tags")
+	}
+}
+
+func TestCollectorOnXMLWithXML(t *testing.T) {
+	testCollectorOnXMLWithXML(t, "/xml")
+}
+
+func TestCollectorOnXMLWithXMLCompressed(t *testing.T) {
+	testCollectorOnXMLWithXML(t, "/test.xml.gz")
+}
+
+func TestCollectorNonexistentXMLGZ(t *testing.T) {
+	// This is a regression test for colly
+	// attempting to decompress all .xml.gz URLs
+	// even if they're not compressed.
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector(ParseHTTPErrorResponse())
+
+	onResponseCalled := false
+
+	c.OnResponse(func(resp *Response) {
+		onResponseCalled = true
+		if got, want := strings.TrimSpace(string(resp.Body)), custom404; got != want {
+			t.Errorf("wrong response body got=%q want=%q", got, want)
+		}
+	})
+
+	c.OnError(func(resp *Response, err error) {
+		t.Errorf("called on OnError: err=%v", err)
+	})
+
+	c.Visit(ts.URL + "/nonexistent.xml.gz")
+
+	if !onResponseCalled {
+		t.Error("OnResponse was not called")
+	}
+}
+
+func TestCollectorEmptyXMLGZ(t *testing.T) {
+	// This is a regression test for colly
+	// attempting to decompress all .xml.gz URLs
+	// even if they're not compressed.
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+
+	onResponseCalled := false
+
+	c.OnResponse(func(resp *Response) {
+		onResponseCalled = true
+		if got, want := strings.TrimSpace(string(resp.Body)), ""; got != want {
+			t.Errorf("wrong response body got=%q want=%q", got, want)
+		}
+	})
+
+	c.OnError(func(resp *Response, err error) {
+		t.Errorf("called on OnError: err=%v", err)
+	})
+
+	c.Visit(ts.URL + "/empty-response.xml.gz")
+
+	if !onResponseCalled {
+		t.Error("OnResponse was not called")
 	}
 }
 
@@ -1297,6 +1797,25 @@ func TestCollectorDepth(t *testing.T) {
 	}
 }
 
+func TestCollectorRequests(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+	maxRequests := uint32(5)
+	c1 := NewCollector(
+		MaxRequests(maxRequests),
+		AllowURLRevisit(),
+	)
+	requestCount := 0
+	c1.OnResponse(func(resp *Response) {
+		requestCount++
+		c1.Visit(ts.URL)
+	})
+	c1.Visit(ts.URL)
+	if requestCount != 5 {
+		t.Errorf("Invalid number of requests: %d (expected 5) with MaxRequests", requestCount)
+	}
+}
+
 func TestCollectorContext(t *testing.T) {
 	// "/slow" takes 1 second to return the response.
 	// If context does abort the transfer after 0.5 seconds as it should,
@@ -1368,5 +1887,468 @@ func BenchmarkOnResponse(b *testing.B) {
 
 	for n := 0; n < b.N; n++ {
 		c.Visit(ts.URL)
+	}
+}
+
+func requireSessionCookieSimple(handler http.Handler) http.Handler {
+	const cookieName = "session_id"
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := r.Cookie(cookieName); err == http.ErrNoCookie {
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "1"})
+			http.Redirect(w, r, r.RequestURI, http.StatusFound)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func requireSessionCookieAuthPage(handler http.Handler) http.Handler {
+	const setCookiePath = "/auth"
+	const cookieName = "session_id"
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == setCookiePath {
+			destination := r.URL.Query().Get("return")
+			http.Redirect(w, r, destination, http.StatusFound)
+			return
+		}
+		if _, err := r.Cookie(cookieName); err == http.ErrNoCookie {
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "1"})
+			http.Redirect(w, r, setCookiePath+"?return="+url.QueryEscape(r.RequestURI), http.StatusFound)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+func TestCallbackDetachment(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+	c.AllowURLRevisit = true
+
+	var executions [3]int // tracks number of executions of each callback
+
+	c.OnHTML("#firstElem", func(e *HTMLElement) {
+		executions[0]++
+		// Detach this callback after first execution
+		c.OnHTMLDetach("#firstElem")
+	})
+	c.OnHTML("#secondElem", func(e *HTMLElement) {
+		executions[1]++
+	})
+	c.OnHTML("#thirdElem", func(e *HTMLElement) {
+		executions[2]++
+	})
+
+	// First visit - all callbacks should execute
+	c.Visit(ts.URL + "/callback_test")
+	// Second visit - first callback should NOT execute
+	c.Visit(ts.URL + "/callback_test")
+
+	// Verify callback counts
+	if executions[0] != 1 {
+		t.Errorf("firstElem callback executed %d times, expected 1", executions[0])
+	}
+	if executions[1] != 2 {
+		t.Errorf("secondElem callback executed %d times, expected 2", executions[1])
+	}
+	if executions[2] != 2 {
+		t.Errorf("thirdElem callback executed %d times, expected 2", executions[2])
+	}
+}
+
+func TestCollectorPostRetry(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	postValue := "hello"
+	c := NewCollector()
+	try := false
+	c.OnResponse(func(r *Response) {
+		if r.Ctx.Get("notFirst") == "" {
+			r.Ctx.Put("notFirst", "first")
+			_ = r.Request.Retry()
+			return
+		}
+		if postValue != string(r.Body) {
+			t.Error("Failed to send data with POST")
+		}
+		try = true
+	})
+
+	c.Post(ts.URL+"/login", map[string]string{
+		"name": postValue,
+	})
+	if !try {
+		t.Error("OnResponse Retry was not called")
+	}
+}
+func TestCollectorGetRetry(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+	try := false
+
+	c := NewCollector()
+
+	c.OnResponse(func(r *Response) {
+		if r.Ctx.Get("notFirst") == "" {
+			r.Ctx.Put("notFirst", "first")
+			_ = r.Request.Retry()
+			return
+		}
+		if !bytes.Equal(r.Body, serverIndexResponse) {
+			t.Error("Response body does not match with the original content")
+		}
+		try = true
+	})
+
+	c.Visit(ts.URL)
+	if !try {
+		t.Error("OnResponse Retry was not called")
+	}
+}
+
+func TestCollectorPostRetryUnseekable(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+	try := false
+	postValue := "hello"
+	c := NewCollector()
+
+	c.OnResponse(func(r *Response) {
+		if postValue != string(r.Body) {
+			t.Error("Failed to send data with POST")
+		}
+
+		if r.Ctx.Get("notFirst") == "" {
+			r.Ctx.Put("notFirst", "first")
+			err := r.Request.Retry()
+			if !errors.Is(err, ErrRetryBodyUnseekable) {
+				t.Errorf("Unexpected error Type ErrRetryBodyUnseekable : %v", err)
+			}
+			return
+		}
+		try = true
+	})
+	c.Request("POST", ts.URL+"/login", bytes.NewBuffer([]byte("name="+postValue)), nil, nil)
+	if try {
+		t.Error("OnResponse Retry was called but BodyUnseekable")
+	}
+}
+
+func TestRedirectErrorRetry(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+	c := NewCollector()
+	c.OnError(func(r *Response, err error) {
+		if r.Ctx.Get("notFirst") == "" {
+			r.Ctx.Put("notFirst", "first")
+			_ = r.Request.Retry()
+			return
+		}
+		if e := (&AlreadyVisitedError{}); errors.As(err, &e) {
+			t.Error("loop AlreadyVisitedError")
+		}
+
+	})
+	c.OnResponse(func(response *Response) {
+		//println(1)
+	})
+	c.Visit(ts.URL + "/redirected/")
+	c.Visit(ts.URL + "/redirect")
+}
+
+func TestCheckRequestHeadersFunc(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+	try := false
+
+	c := NewCollector()
+
+	c.OnRequestHeaders(func(r *Request) {
+		try = true
+		r.Abort()
+	})
+	c.OnScraped(func(r *Response) {
+		try = false
+	})
+	c.Visit(ts.URL)
+	if try == false {
+		t.Error("TestCheckRequestHeadersFunc failed")
+	}
+}
+
+func TestIssue745GzipURLWith404Response(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	c := NewCollector()
+
+	var responseStatusCode int
+	c.OnError(func(resp *Response, err error) {
+		responseStatusCode = resp.StatusCode
+		// The error should NOT be "gzip: invalid header".
+		// A 404 response for a .xml.gz URL should be treated as a
+		// normal HTTP error, not a decompression failure.
+		if strings.Contains(err.Error(), "gzip") {
+			t.Errorf("Expected HTTP error, got gzip decompression error: %v", err)
+		}
+	})
+
+	c.OnResponse(func(resp *Response) {
+		// A 404 should not reach OnResponse as a successful response
+		if resp.StatusCode == 404 {
+			responseStatusCode = resp.StatusCode
+		}
+	})
+
+	c.Visit(ts.URL + "/sitemap.xml.gz")
+
+	// The response should have been received (either via OnError or OnResponse)
+	// with status 404, not a gzip decompression error
+	if responseStatusCode != 404 {
+		t.Errorf("Expected status code 404, got %d", responseStatusCode)
+	}
+}
+
+// TestSharedLimitRule_AInitThenBInit_ANotStuck verifies that sharing a single
+// *LimitRule across multiple Collectors does not deadlock the in-flight
+// requests of an earlier Collector when a later Collector calls Limit().
+//
+// Scenario:
+//  1. Collector A calls Limit(rule), then issues several requests that occupy
+//     slots in rule.waitChan.
+//  2. Collector B calls Limit(rule), which invokes rule.Init() again.
+//  3. A's pending handlers are released; A.Wait() must return.
+//
+// Without the `if r.waitChan == nil` guard in (*LimitRule).Init(), step 2
+// rebuilds rule.waitChan with a brand-new empty channel. The fetch goroutines
+// that A had already in flight then receive from the new (empty) channel in
+// their `defer <-r.waitChan`, blocking forever — A.Wait() deadlocks.
+func TestSharedLimitRule_AInitThenBInit_ANotStuck(t *testing.T) {
+	release := make(chan struct{})
+	var inHandler int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&inHandler, 1)
+		<-release
+	}))
+	defer srv.Close()
+
+	rule := &LimitRule{DomainGlob: "*", Parallelism: 2}
+
+	// A initializes the rule first and dispatches enough requests to occupy
+	// every slot in waitChan.
+	a := NewCollector(Async(true), AllowURLRevisit())
+	if err := a.Limit(rule); err != nil {
+		t.Fatalf("a.Limit: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		_ = a.Visit(fmt.Sprintf("%s/a/%d", srv.URL, i))
+	}
+
+	// Wait until at least Parallelism requests are actually inside the
+	// handler — at that point they have already pushed into waitChan.
+	deadline := time.Now().Add(3 * time.Second)
+	for atomic.LoadInt64(&inHandler) < 2 {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("timed out waiting for A's requests to reach the handler, got=%d",
+				atomic.LoadInt64(&inHandler))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// B initializes the same rule. Without the guard this rebuilds waitChan
+	// and orphans A's already-acquired slots.
+	b := NewCollector(Async(true), AllowURLRevisit())
+	if err := b.Limit(rule); err != nil {
+		t.Fatalf("b.Limit: %v", err)
+	}
+	_ = b
+
+	// Let A's in-flight handlers return; their defers will run <-r.waitChan.
+	close(release)
+
+	done := make(chan struct{})
+	go func() {
+		a.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		// A returned cleanly — the guard preserved A's waitChan.
+	case <-time.After(10 * time.Second):
+		t.Fatalf("A.Wait() timed out: A is stuck because B.Limit rebuilt rule.waitChan")
+	}
+}
+
+// TestSharedLimitRuleRace exercises (*LimitRule).Init() under concurrent
+// access by having two Collectors call Limit(rule) on the same *LimitRule
+// from separate goroutines. Designed to be run with `go test -race`.
+//
+// Without the lock inside Init(), the two goroutines race on
+// compiledRegexp / compiledGlob / waitChan assignment, which the race
+// detector flags. With the lock, Init() serializes and the idempotency
+// guard ensures only the first caller initializes the rule; the second
+// is a no-op.
+//
+// This test only asserts the absence of a data race — successful return
+// under `-race` is the pass condition. It does not exercise request
+// flow; see TestSharedLimitRule_AInitThenBInit_ANotStuck for that.
+func TestSharedLimitRuleRace(t *testing.T) {
+	rule := &LimitRule{DomainGlob: "*", Parallelism: 2}
+	wg := sync.WaitGroup{}
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			a := NewCollector()
+			_ = a.Limit(rule)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestLimitRuleClone verifies that Clone copies every exported field, leaves
+// unexported state zeroed, and produces a rule that is independent of the
+// original (mutating one must not affect the other, and Init on the clone
+// must not touch the source's compiled state or waitChan).
+func TestLimitRuleClone(t *testing.T) {
+	orig := &LimitRule{
+		DomainRegexp: `^example\.com$`,
+		DomainGlob:   "*.example.com",
+		Delay:        250 * time.Millisecond,
+		RandomDelay:  500 * time.Millisecond,
+		Parallelism:  4,
+	}
+	if err := orig.Init(); err != nil {
+		t.Fatalf("orig.Init() failed: %v", err)
+	}
+
+	clone := orig.Clone()
+
+	if clone == orig {
+		t.Fatal("Clone returned the same pointer as the source")
+	}
+	if clone.DomainRegexp != orig.DomainRegexp ||
+		clone.DomainGlob != orig.DomainGlob ||
+		clone.Delay != orig.Delay ||
+		clone.RandomDelay != orig.RandomDelay ||
+		clone.Parallelism != orig.Parallelism {
+		t.Fatalf("exported fields not copied: got %+v want %+v", clone, orig)
+	}
+	if clone.waitChan != nil {
+		t.Error("clone.waitChan should be nil, got non-nil")
+	}
+	if clone.compiledRegexp != nil {
+		t.Error("clone.compiledRegexp should be nil, got non-nil")
+	}
+	if clone.compiledGlob != nil {
+		t.Error("clone.compiledGlob should be nil, got non-nil")
+	}
+
+	clone.DomainGlob = "*.other.com"
+	clone.Parallelism = 99
+	if orig.DomainGlob != "*.example.com" || orig.Parallelism != 4 {
+		t.Fatalf("mutating clone affected source: %+v", orig)
+	}
+
+	origWaitChan := orig.waitChan
+	origCompiled := orig.compiledRegexp
+	if err := clone.Init(); err != nil {
+		t.Fatalf("clone.Init() failed: %v", err)
+	}
+	if clone.waitChan == nil {
+		t.Error("clone.waitChan should be initialized after Init")
+	}
+	if clone.waitChan == orig.waitChan {
+		t.Error("clone.Init() should produce its own waitChan, not share the source's")
+	}
+	if orig.waitChan != origWaitChan || orig.compiledRegexp != origCompiled {
+		t.Error("clone.Init() must not mutate the source's unexported state")
+	}
+}
+
+func TestRequestMarshalRoundtripHost(t *testing.T) {
+	c := NewCollector()
+	u, _ := url.Parse("http://example.com/foo")
+	req := &Request{
+		Method:    "GET",
+		URL:       u,
+		Host:      "vhost.example.com",
+		Ctx:       NewContext(),
+		Headers:   &http.Header{},
+		collector: c,
+	}
+	data, err := req.Marshal()
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	got, err := c.UnmarshalRequest(data)
+	if err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if got.Host != "vhost.example.com" {
+		t.Errorf("Host not preserved: got %q want %q", got.Host, "vhost.example.com")
+	}
+}
+
+func TestPostMultipartEscapesFieldNames(t *testing.T) {
+	boundary := "test-boundary"
+	data := map[string][]byte{
+		"normal":      []byte("value"),
+		"quote\"d":    []byte("v1"),
+		"back\\slash": []byte("v2"),
+		"new\r\nline": []byte("v3"),
+	}
+	raw, err := io.ReadAll(createMultipartReader(boundary, data))
+	if err != nil {
+		t.Fatalf("unexpected error reading multipart body: %v", err)
+	}
+
+	mr := multipart.NewReader(bytes.NewReader(raw), boundary)
+	// The generated body starts with a Content-type preamble line, which
+	// multipart readers are allowed to skip.
+	names := map[string]bool{}
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error parsing multipart body: %v", err)
+		}
+		names[part.FormName()] = true
+	}
+	// Go's multipart parser unescapes quoted-string values (\" -> ", \\ -> \)
+	// while percent-encoded CR/LF stays literal, per RFC 7578 §4.2.
+	for _, want := range []string{`normal`, `quote"d`, `back\slash`, "new%0D%0Aline"} {
+		if !names[want] {
+			t.Errorf("expected escaped field name %q in parsed parts, got %v", want, names)
+		}
+	}
+	// Ensure no raw header injection: the raw body must not contain the
+	// unescaped field name with a newline.
+	if bytes.Contains(raw, []byte("name=\"new\r\nline\"")) {
+		t.Errorf("raw multipart body contains unescaped newline in field name")
+	}
+}
+
+func TestEscapeMultipartFieldNamePreservesInvalidUTF8(t *testing.T) {
+	// A range loop over the string would replace these bytes with U+FFFD,
+	// silently corrupting the field name. strings.NewReplacer keeps the
+	// original bytes intact.
+	name := "bad\xff\xfe"
+	escaped := escapeMultipartFieldName(name)
+	if !strings.Contains(escaped, "\xff\xfe") {
+		t.Errorf("escapeMultipartFieldName dropped invalid UTF-8 bytes: %q", escaped)
+	}
+	// U+FFFD encodes to EF BF BD in UTF-8; check the raw bytes rather than
+	// using ContainsRune, which would itself decode the invalid bytes.
+	if bytes.Contains([]byte(escaped), []byte{0xEF, 0xBF, 0xBD}) {
+		t.Errorf("escapeMultipartFieldName replaced invalid UTF-8 with U+FFFD: %q", escaped)
 	}
 }

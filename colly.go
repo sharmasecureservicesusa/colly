@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"net/http/cookiejar"
@@ -32,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +44,7 @@ import (
 	"github.com/gocolly/colly/v2/debug"
 	"github.com/gocolly/colly/v2/storage"
 	"github.com/kennygrant/sanitize"
+	whatwgUrl "github.com/nlnwa/whatwg-url/url"
 	"github.com/temoto/robotstxt"
 	"google.golang.org/appengine/urlfetch"
 )
@@ -55,13 +56,19 @@ type CollectorOption func(*Collector)
 type Collector struct {
 	// UserAgent is the User-Agent string used by HTTP requests
 	UserAgent string
+	// Custom headers for the request
+	Headers *http.Header
 	// MaxDepth limits the recursion depth of visited URLs.
 	// Set it to 0 for infinite recursion (default).
 	MaxDepth int
 	// AllowedDomains is a domain whitelist.
+	// DNS names are matched case-insensitively; trailing dots remain significant.
+	// IPv6 literals, including zone identifiers, are matched exactly.
 	// Leave it blank to allow any domains to be visited
 	AllowedDomains []string
 	// DisallowedDomains is a domain blacklist.
+	// DNS names are matched case-insensitively; trailing dots remain significant.
+	// IPv6 literals, including zone identifiers, are matched exactly.
 	DisallowedDomains []string
 	// DisallowedURLFilters is a list of regular expressions which restricts
 	// visiting URLs. If any of the rules matches to a URL the
@@ -113,6 +120,9 @@ type Collector struct {
 	// Context is the context that will be used for HTTP requests. You can set this
 	// to support clean cancellation of scraping.
 	Context context.Context
+	// MaxRequests limit the number of requests done by the instance.
+	// Set it to 0 for infinite requests (default).
+	MaxRequests uint32
 
 	store                    storage.Storage
 	debugger                 debug.Debugger
@@ -122,13 +132,17 @@ type Collector struct {
 	requestCallbacks         []RequestCallback
 	responseCallbacks        []ResponseCallback
 	responseHeadersCallbacks []ResponseHeadersCallback
+	requestHeadersCallbacks  []RequestCallback
 	errorCallbacks           []ErrorCallback
 	scrapedCallbacks         []ScrapedCallback
-	requestCount             uint32
-	responseCount            uint32
+	requestCount             atomic.Uint32
+	responseCount            atomic.Uint32
 	backend                  *httpBackend
 	wg                       *sync.WaitGroup
 	lock                     *sync.RWMutex
+	// CacheExpiration sets the maximum age for cache files.
+	// If a cached file is older than this duration, it will be ignored and refreshed.
+	CacheExpiration time.Duration
 }
 
 // RequestCallback is a type alias for OnRequest callback functions
@@ -155,14 +169,36 @@ type ScrapedCallback func(*Response)
 // ProxyFunc is a type alias for proxy setter functions.
 type ProxyFunc func(*http.Request) (*url.URL, error)
 
+// AlreadyVisitedError is the error type for already visited URLs.
+//
+// It's returned synchronously by Visit when the URL passed to Visit
+// is already visited.
+//
+// When already visited URL is encountered after following
+// redirects, this error appears in OnError callback, and if Async
+// mode is not enabled, is also returned by Visit.
+type AlreadyVisitedError struct {
+	// Destination is the URL that was attempted to be visited.
+	// It might not match the URL passed to Visit if redirect
+	// was followed.
+	Destination *url.URL
+}
+
+// Error implements error interface.
+func (e *AlreadyVisitedError) Error() string {
+	return fmt.Sprintf("%q already visited", e.Destination)
+}
+
 type htmlCallbackContainer struct {
 	Selector string
 	Function HTMLCallback
+	active   atomic.Bool
 }
 
 type xmlCallbackContainer struct {
 	Query    string
 	Function XMLCallback
+	active   atomic.Bool
 }
 
 type cookieJarSerializer struct {
@@ -177,7 +213,13 @@ var collectorCounter uint32
 type key int
 
 // ProxyURLKey is the context key for the request proxy address.
-const ProxyURLKey key = iota
+const (
+	ProxyURLKey key = iota
+	CheckRevisitKey
+)
+
+// The prefix for environment variables of Colly settings
+const envVariablePrefix = "COLLY_"
 
 var (
 	// ErrForbiddenDomain is the error thrown if visiting
@@ -194,8 +236,6 @@ var (
 	// ErrNoURLFiltersMatch is the error thrown if visiting
 	// a URL which is not allowed by URLFilters
 	ErrNoURLFiltersMatch = errors.New("No URLFilters match")
-	// ErrAlreadyVisited is the error type for already visited URLs
-	ErrAlreadyVisited = errors.New("URL already visited")
 	// ErrRobotsTxtBlocked is the error type for robots.txt errors
 	ErrRobotsTxtBlocked = errors.New("URL blocked by robots.txt")
 	// ErrNoCookieJar is the error type for missing cookie jar
@@ -206,8 +246,14 @@ var (
 	ErrEmptyProxyURL = errors.New("Proxy URL list is empty")
 	// ErrAbortedAfterHeaders is the error returned when OnResponseHeaders aborts the transfer.
 	ErrAbortedAfterHeaders = errors.New("Aborted after receiving response headers")
+	// ErrAbortedBeforeRequest is the error returned when OnResponseHeaders aborts the transfer.
+	ErrAbortedBeforeRequest = errors.New("Aborted before Do Request")
 	// ErrQueueFull is the error returned when the queue is full
 	ErrQueueFull = errors.New("Queue MaxSize reached")
+	// ErrMaxRequests is the error returned when exceeding max requests
+	ErrMaxRequests = errors.New("Max Requests limit reached")
+	// ErrRetryBodyUnseekable is the error when retry with not seekable body
+	ErrRetryBodyUnseekable = errors.New("Retry Body Unseekable")
 )
 
 var envMap = map[string]func(*Collector, string){
@@ -248,6 +294,12 @@ var envMap = map[string]func(*Collector, string){
 			c.MaxDepth = maxDepth
 		}
 	},
+	"MAX_REQUESTS": func(c *Collector, val string) {
+		maxRequests, err := strconv.ParseUint(val, 0, 32)
+		if err == nil {
+			c.MaxRequests = uint32(maxRequests)
+		}
+	},
 	"PARSE_HTTP_ERROR_RESPONSE": func(c *Collector, val string) {
 		c.ParseHTTPErrorResponse = isYesString(val)
 	},
@@ -258,6 +310,8 @@ var envMap = map[string]func(*Collector, string){
 		c.UserAgent = val
 	},
 }
+
+var urlParser = whatwgUrl.NewParser(whatwgUrl.WithPercentEncodeSinglePercentSign())
 
 // NewCollector creates a new Collector instance with default configuration
 func NewCollector(options ...CollectorOption) *Collector {
@@ -280,6 +334,17 @@ func UserAgent(ua string) CollectorOption {
 	}
 }
 
+// Headers sets the custom headers used by the Collector.
+func Headers(headers map[string]string) CollectorOption {
+	return func(c *Collector) {
+		customHeaders := make(http.Header)
+		for header, value := range headers {
+			customHeaders.Add(header, value)
+		}
+		c.Headers = &customHeaders
+	}
+}
+
 // MaxDepth limits the recursion depth of visited URLs.
 func MaxDepth(depth int) CollectorOption {
 	return func(c *Collector) {
@@ -287,7 +352,17 @@ func MaxDepth(depth int) CollectorOption {
 	}
 }
 
+// MaxRequests limit the number of requests done by the instance.
+// Set it to 0 for infinite requests (default).
+func MaxRequests(max uint32) CollectorOption {
+	return func(c *Collector) {
+		c.MaxRequests = max
+	}
+}
+
 // AllowedDomains sets the domain whitelist used by the Collector.
+// DNS names are matched case-insensitively; trailing dots remain significant.
+// IPv6 literals, including zone identifiers, are matched exactly.
 func AllowedDomains(domains ...string) CollectorOption {
 	return func(c *Collector) {
 		c.AllowedDomains = domains
@@ -302,6 +377,8 @@ func ParseHTTPErrorResponse() CollectorOption {
 }
 
 // DisallowedDomains sets the domain blacklist used by the Collector.
+// DNS names are matched case-insensitively; trailing dots remain significant.
+// IPv6 literals, including zone identifiers, are matched exactly.
 func DisallowedDomains(domains ...string) CollectorOption {
 	return func(c *Collector) {
 		c.DisallowedDomains = domains
@@ -379,7 +456,11 @@ func ID(id uint32) CollectorOption {
 // Async turns on asynchronous network requests.
 func Async(a ...bool) CollectorOption {
 	return func(c *Collector) {
-		c.Async = true
+		if len(a) > 0 {
+			c.Async = a[0]
+		} else {
+			c.Async = true
+		}
 	}
 }
 
@@ -406,11 +487,21 @@ func CheckHead() CollectorOption {
 	}
 }
 
+// CacheExpiration sets the maximum age for cache files.
+// If a cached file is older than this duration, it will be ignored and refreshed.
+func CacheExpiration(d time.Duration) CollectorOption {
+	return func(c *Collector) {
+		c.CacheExpiration = d
+	}
+}
+
 // Init initializes the Collector's private variables and sets default
 // configuration for the Collector
 func (c *Collector) Init() {
-	c.UserAgent = "colly - https://github.com/gocolly/colly/v2"
+	c.UserAgent = "colly - https://github.com/gocolly/colly"
+	c.Headers = nil
 	c.MaxDepth = 0
+	c.MaxRequests = 0
 	c.store = &storage.InMemoryStorage{}
 	c.store.Init()
 	c.MaxBodySize = 10 * 1024 * 1024
@@ -431,13 +522,14 @@ func (c *Collector) Init() {
 // With an Http.Client that is provided by appengine/urlfetch
 // This function should be used when the scraper is run on
 // Google App Engine. Example:
-//   func startScraper(w http.ResponseWriter, r *http.Request) {
-//     ctx := appengine.NewContext(r)
-//     c := colly.NewCollector()
-//     c.Appengine(ctx)
-//      ...
-//     c.Visit("https://google.ca")
-//   }
+//
+//	func startScraper(w http.ResponseWriter, r *http.Request) {
+//	  ctx := appengine.NewContext(r)
+//	  c := colly.NewCollector()
+//	  c.Appengine(ctx)
+//	   ...
+//	  c.Visit("https://google.ca")
+//	}
 func (c *Collector) Appengine(ctx context.Context) {
 	client := urlfetch.Client(ctx)
 	client.Jar = c.backend.Client.Jar
@@ -542,51 +634,59 @@ func (c *Collector) UnmarshalRequest(r []byte) (*Request, error) {
 		Depth:     req.Depth,
 		Body:      bytes.NewReader(req.Body),
 		Ctx:       ctx,
-		ID:        atomic.AddUint32(&c.requestCount, 1),
+		ID:        c.requestCount.Add(1),
 		Headers:   &req.Headers,
+		Host:      req.Host,
 		collector: c,
 	}, nil
 }
 
 func (c *Collector) scrape(u, method string, depth int, requestData io.Reader, ctx *Context, hdr http.Header, checkRevisit bool) error {
-	parsedURL, err := url.Parse(u)
+	parsedWhatwgURL, err := urlParser.Parse(u)
 	if err != nil {
 		return err
 	}
-	if err := c.requestCheck(u, parsedURL, method, requestData, depth, checkRevisit); err != nil {
+	parsedURL, err := url.Parse(parsedWhatwgURL.Href(false))
+	if err != nil {
 		return err
 	}
-
 	if hdr == nil {
 		hdr = http.Header{}
+		if c.Headers != nil {
+			for k, v := range *c.Headers {
+				for _, value := range v {
+					hdr.Add(k, value)
+				}
+			}
+		}
 	}
 	if _, ok := hdr["User-Agent"]; !ok {
 		hdr.Set("User-Agent", c.UserAgent)
 	}
-	rc, ok := requestData.(io.ReadCloser)
-	if !ok && requestData != nil {
-		rc = ioutil.NopCloser(requestData)
+	if seeker, ok := requestData.(io.ReadSeeker); ok {
+		_, err := seeker.Seek(0, io.SeekStart)
+		if err != nil {
+			return err
+		}
 	}
+
+	req, err := http.NewRequest(method, parsedURL.String(), requestData)
+	if err != nil {
+		return err
+	}
+	req.Header = hdr
 	// The Go HTTP API ignores "Host" in the headers, preferring the client
 	// to use the Host field on Request.
-	host := parsedURL.Host
 	if hostHeader := hdr.Get("Host"); hostHeader != "" {
-		host = hostHeader
-	}
-	req := &http.Request{
-		Method:     method,
-		URL:        parsedURL,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     hdr,
-		Body:       rc,
-		Host:       host,
+		req.Host = hostHeader
 	}
 	// note: once 1.13 is minimum supported Go version,
 	// replace this with http.NewRequestWithContext
-	req = req.WithContext(c.Context)
-	setRequestBody(req, requestData)
+	req = req.WithContext(context.WithValue(c.Context, CheckRevisitKey, checkRevisit))
+
+	if err := c.requestCheck(parsedURL, method, req.GetBody, depth, checkRevisit); err != nil {
+		return err
+	}
 	u = parsedURL.String()
 	c.wg.Add(1)
 	if c.Async {
@@ -594,38 +694,6 @@ func (c *Collector) scrape(u, method string, depth int, requestData io.Reader, c
 		return nil
 	}
 	return c.fetch(u, method, depth, requestData, ctx, hdr, req)
-}
-
-func setRequestBody(req *http.Request, body io.Reader) {
-	if body != nil {
-		switch v := body.(type) {
-		case *bytes.Buffer:
-			req.ContentLength = int64(v.Len())
-			buf := v.Bytes()
-			req.GetBody = func() (io.ReadCloser, error) {
-				r := bytes.NewReader(buf)
-				return ioutil.NopCloser(r), nil
-			}
-		case *bytes.Reader:
-			req.ContentLength = int64(v.Len())
-			snapshot := *v
-			req.GetBody = func() (io.ReadCloser, error) {
-				r := snapshot
-				return ioutil.NopCloser(&r), nil
-			}
-		case *strings.Reader:
-			req.ContentLength = int64(v.Len())
-			snapshot := *v
-			req.GetBody = func() (io.ReadCloser, error) {
-				r := snapshot
-				return ioutil.NopCloser(&r), nil
-			}
-		}
-		if req.GetBody != nil && req.ContentLength == 0 {
-			req.Body = http.NoBody
-			req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
-		}
-	}
 }
 
 func (c *Collector) fetch(u, method string, depth int, requestData io.Reader, ctx *Context, hdr http.Header, req *http.Request) error {
@@ -636,12 +704,17 @@ func (c *Collector) fetch(u, method string, depth int, requestData io.Reader, ct
 	request := &Request{
 		URL:       req.URL,
 		Headers:   &req.Header,
+		Host:      req.Host,
 		Ctx:       ctx,
 		Depth:     depth,
 		Method:    method,
 		Body:      requestData,
 		collector: c,
-		ID:        atomic.AddUint32(&c.requestCount, 1),
+		ID:        c.requestCount.Add(1),
+	}
+
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "*/*")
 	}
 
 	c.handleOnRequest(request)
@@ -654,17 +727,13 @@ func (c *Collector) fetch(u, method string, depth int, requestData io.Reader, ct
 		req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
 	}
 
-	if req.Header.Get("Accept") == "" {
-		req.Header.Set("Accept", "*/*")
-	}
-
 	var hTrace *HTTPTrace
 	if c.TraceHTTP {
 		hTrace = &HTTPTrace{}
 		req = hTrace.WithTrace(req)
 	}
 	origURL := req.URL
-	checkHeadersFunc := func(req *http.Request, statusCode int, headers http.Header) bool {
+	checkResponseHeadersFunc := func(req *http.Request, statusCode int, headers http.Header) bool {
 		if req.URL != origURL {
 			request.URL = req.URL
 			request.Headers = &req.Header
@@ -672,14 +741,18 @@ func (c *Collector) fetch(u, method string, depth int, requestData io.Reader, ct
 		c.handleOnResponseHeaders(&Response{Ctx: ctx, Request: request, StatusCode: statusCode, Headers: &headers})
 		return !request.abort
 	}
-	response, err := c.backend.Cache(req, c.MaxBodySize, checkHeadersFunc, c.CacheDir)
+	checkRequestHeadersFunc := func(req *http.Request) bool {
+		c.handleOnRequestHeaders(request)
+		return !request.abort
+	}
+	response, err := c.backend.Cache(req, c.MaxBodySize, checkRequestHeadersFunc, checkResponseHeadersFunc, c.CacheDir, c.CacheExpiration)
 	if proxyURL, ok := req.Context().Value(ProxyURLKey).(string); ok {
 		request.ProxyURL = proxyURL
 	}
 	if err := c.handleOnError(response, err, request, ctx); err != nil {
 		return err
 	}
-	atomic.AddUint32(&c.responseCount, 1)
+	c.responseCount.Add(1)
 	response.Ctx = ctx
 	response.Request = request
 	response.Trace = hTrace
@@ -706,25 +779,16 @@ func (c *Collector) fetch(u, method string, depth int, requestData io.Reader, ct
 	return err
 }
 
-func (c *Collector) requestCheck(u string, parsedURL *url.URL, method string, requestData io.Reader, depth int, checkRevisit bool) error {
-	if u == "" {
-		return ErrMissingURL
-	}
+func (c *Collector) requestCheck(parsedURL *url.URL, method string, getBody func() (io.ReadCloser, error), depth int, checkRevisit bool) error {
+	u := parsedURL.String()
 	if c.MaxDepth > 0 && c.MaxDepth < depth {
 		return ErrMaxDepth
 	}
-	if len(c.DisallowedURLFilters) > 0 {
-		if isMatchingFilter(c.DisallowedURLFilters, []byte(u)) {
-			return ErrForbiddenURL
-		}
+	if c.MaxRequests > 0 && c.requestCount.Load() >= c.MaxRequests {
+		return ErrMaxRequests
 	}
-	if len(c.URLFilters) > 0 {
-		if !isMatchingFilter(c.URLFilters, []byte(u)) {
-			return ErrNoURLFiltersMatch
-		}
-	}
-	if !c.isDomainAllowed(parsedURL.Hostname()) {
-		return ErrForbiddenDomain
+	if err := c.checkFilters(u, parsedURL.Hostname()); err != nil {
+		return err
 	}
 	if method != "HEAD" && !c.IgnoreRobotsTxt {
 		if err := c.checkRobots(parsedURL); err != nil {
@@ -732,46 +796,69 @@ func (c *Collector) requestCheck(u string, parsedURL *url.URL, method string, re
 		}
 	}
 	if checkRevisit && !c.AllowURLRevisit {
-		h := fnv.New64a()
-		h.Write([]byte(u))
-
-		var uHash uint64
-		if method == "GET" {
-			uHash = h.Sum64()
-		} else if requestData != nil {
-			h.Write(streamToByte(requestData))
-			uHash = h.Sum64()
-		} else {
+		// TODO weird behaviour, it allows CheckHead to work correctly,
+		// but it should probably better be solved with
+		// "check-but-not-save" flag or something
+		if method != "GET" && getBody == nil {
 			return nil
 		}
 
+		var body io.ReadCloser
+		if getBody != nil {
+			var err error
+			body, err = getBody()
+			if err != nil {
+				return err
+			}
+			defer body.Close()
+		}
+		uHash := requestHash(u, body)
 		visited, err := c.store.IsVisited(uHash)
 		if err != nil {
 			return err
 		}
 		if visited {
-			return ErrAlreadyVisited
+			return &AlreadyVisitedError{parsedURL}
 		}
 		return c.store.Visited(uHash)
 	}
 	return nil
 }
 
-func (c *Collector) isDomainAllowed(domain string) bool {
-	for _, d2 := range c.DisallowedDomains {
-		if d2 == domain {
-			return false
+func (c *Collector) checkFilters(URL, domain string) error {
+	if len(c.DisallowedURLFilters) > 0 {
+		if isMatchingFilter(c.DisallowedURLFilters, []byte(URL)) {
+			return ErrForbiddenURL
 		}
+	}
+	if len(c.URLFilters) > 0 {
+		if !isMatchingFilter(c.URLFilters, []byte(URL)) {
+			return ErrNoURLFiltersMatch
+		}
+	}
+	if !c.isDomainAllowed(domain) {
+		return ErrForbiddenDomain
+	}
+	return nil
+}
+
+func (c *Collector) isDomainAllowed(domain string) bool {
+	// Preserve exact matching for IPv6 literals: zone identifiers may be
+	// case-sensitive.
+	isIPv6 := strings.Contains(domain, ":")
+	matches := func(configured string) bool {
+		if isIPv6 {
+			return configured == domain
+		}
+		return strings.EqualFold(configured, domain)
+	}
+	if slices.ContainsFunc(c.DisallowedDomains, matches) {
+		return false
 	}
 	if c.AllowedDomains == nil || len(c.AllowedDomains) == 0 {
 		return true
 	}
-	for _, d2 := range c.AllowedDomains {
-		if d2 == domain {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(c.AllowedDomains, matches)
 }
 
 func (c *Collector) checkRobots(u *url.URL) error {
@@ -781,7 +868,31 @@ func (c *Collector) checkRobots(u *url.URL) error {
 
 	if !ok {
 		// no robots file cached
-		resp, err := c.backend.Client.Get(u.Scheme + "://" + u.Host + "/robots.txt")
+
+		// Prepare request,
+		req, err := http.NewRequest("GET", u.Scheme+"://"+u.Host+"/robots.txt", nil)
+		if err != nil {
+			return err
+		}
+		hdr := http.Header{}
+		if c.Headers != nil {
+			for k, v := range *c.Headers {
+				for _, value := range v {
+					hdr.Add(k, value)
+				}
+			}
+		}
+		if _, ok := hdr["User-Agent"]; !ok {
+			hdr.Set("User-Agent", c.UserAgent)
+		}
+		req.Header = hdr
+		// The Go HTTP API ignores "Host" in the headers, preferring the client
+		// to use the Host field on Request.
+		if hostHeader := hdr.Get("Host"); hostHeader != "" {
+			req.Host = hostHeader
+		}
+
+		resp, err := c.backend.Client.Do(req)
 		if err != nil {
 			return err
 		}
@@ -816,8 +927,8 @@ func (c *Collector) checkRobots(u *url.URL) error {
 func (c *Collector) String() string {
 	return fmt.Sprintf(
 		"Requests made: %d (%d responses) | Callbacks: OnRequest: %d, OnHTML: %d, OnResponse: %d, OnError: %d",
-		atomic.LoadUint32(&c.requestCount),
-		atomic.LoadUint32(&c.responseCount),
+		c.requestCount.Load(),
+		c.responseCount.Load(),
 		len(c.requestCallbacks),
 		len(c.htmlCallbacks),
 		len(c.responseCallbacks),
@@ -858,6 +969,14 @@ func (c *Collector) OnResponseHeaders(f ResponseHeadersCallback) {
 	c.lock.Unlock()
 }
 
+// OnRequestHeaders registers a function. Function will be executed on every
+// request made by the Collector before Request Do
+func (c *Collector) OnRequestHeaders(f RequestCallback) {
+	c.lock.Lock()
+	c.requestHeadersCallbacks = append(c.requestHeadersCallbacks, f)
+	c.lock.Unlock()
+}
+
 // OnResponse registers a function. Function will be executed on every response
 func (c *Collector) OnResponse(f ResponseCallback) {
 	c.lock.Lock()
@@ -876,10 +995,12 @@ func (c *Collector) OnHTML(goquerySelector string, f HTMLCallback) {
 	if c.htmlCallbacks == nil {
 		c.htmlCallbacks = make([]*htmlCallbackContainer, 0, 4)
 	}
-	c.htmlCallbacks = append(c.htmlCallbacks, &htmlCallbackContainer{
+	cc := &htmlCallbackContainer{
 		Selector: goquerySelector,
 		Function: f,
-	})
+	}
+	cc.active.Store(true)
+	c.htmlCallbacks = append(c.htmlCallbacks, cc)
 	c.lock.Unlock()
 }
 
@@ -891,43 +1012,37 @@ func (c *Collector) OnXML(xpathQuery string, f XMLCallback) {
 	if c.xmlCallbacks == nil {
 		c.xmlCallbacks = make([]*xmlCallbackContainer, 0, 4)
 	}
-	c.xmlCallbacks = append(c.xmlCallbacks, &xmlCallbackContainer{
+	cc := &xmlCallbackContainer{
 		Query:    xpathQuery,
 		Function: f,
-	})
+	}
+	cc.active.Store(true)
+	c.xmlCallbacks = append(c.xmlCallbacks, cc)
 	c.lock.Unlock()
 }
 
 // OnHTMLDetach deregister a function. Function will not be execute after detached
 func (c *Collector) OnHTMLDetach(goquerySelector string) {
 	c.lock.Lock()
-	deleteIdx := -1
-	for i, cc := range c.htmlCallbacks {
+	defer c.lock.Unlock()
+
+	for _, cc := range c.htmlCallbacks {
 		if cc.Selector == goquerySelector {
-			deleteIdx = i
-			break
+			cc.active.Store(false)
 		}
 	}
-	if deleteIdx != -1 {
-		c.htmlCallbacks = append(c.htmlCallbacks[:deleteIdx], c.htmlCallbacks[deleteIdx+1:]...)
-	}
-	c.lock.Unlock()
 }
 
 // OnXMLDetach deregister a function. Function will not be execute after detached
 func (c *Collector) OnXMLDetach(xpathQuery string) {
 	c.lock.Lock()
-	deleteIdx := -1
-	for i, cc := range c.xmlCallbacks {
+	defer c.lock.Unlock()
+
+	for _, cc := range c.xmlCallbacks {
 		if cc.Query == xpathQuery {
-			deleteIdx = i
-			break
+			cc.active.Store(false)
 		}
 	}
-	if deleteIdx != -1 {
-		c.xmlCallbacks = append(c.xmlCallbacks[:deleteIdx], c.xmlCallbacks[deleteIdx+1:]...)
-	}
-	c.lock.Unlock()
 }
 
 // OnError registers a function. Function will be executed if an error
@@ -941,8 +1056,8 @@ func (c *Collector) OnError(f ErrorCallback) {
 	c.lock.Unlock()
 }
 
-// OnScraped registers a function. Function will be executed after
-// OnHTML, as a final part of the scraping.
+// OnScraped registers a function that will be executed as the final part of
+// the scraping, after OnHTML and OnXML have finished.
 func (c *Collector) OnScraped(f ScrapedCallback) {
 	c.lock.Lock()
 	if c.scrapedCallbacks == nil {
@@ -1007,7 +1122,7 @@ func (c *Collector) SetProxy(proxyURL string) error {
 // SetProxyFunc sets a custom proxy setter/switcher function.
 // See built-in ProxyFuncs for more details.
 // This method overrides the previously used http.Transport
-// if the type of the transport is not http.RoundTripper.
+// if the type of the transport is not *http.Transport.
 // The proxy type is determined by the URL scheme. "http"
 // and "socks5" are supported. If the scheme is empty,
 // "http" is assumed.
@@ -1067,22 +1182,61 @@ func (c *Collector) handleOnResponseHeaders(r *Response) {
 		f(r)
 	}
 }
+func (c *Collector) handleOnRequestHeaders(r *Request) {
+	if c.debugger != nil {
+		c.debugger.Event(createEvent("requestHeaders", r.ID, c.ID, map[string]string{
+			"url": r.URL.String(),
+		}))
+	}
+	for _, f := range c.requestHeadersCallbacks {
+		f(r)
+	}
+}
 
 func (c *Collector) handleOnHTML(resp *Response) error {
-	if len(c.htmlCallbacks) == 0 || !strings.Contains(strings.ToLower(resp.Headers.Get("Content-Type")), "html") {
+	c.lock.RLock()
+	htmlCallbacks := slices.Clone(c.htmlCallbacks)
+	c.lock.RUnlock()
+
+	if len(htmlCallbacks) == 0 {
 		return nil
 	}
+
+	contentType := resp.Headers.Get("Content-Type")
+	if contentType == "" {
+		contentType = http.DetectContentType(resp.Body)
+	}
+	// implementation of mime.ParseMediaType without parsing the params
+	// part
+	mediatype, _, _ := strings.Cut(contentType, ";")
+	mediatype = strings.TrimSpace(strings.ToLower(mediatype))
+
+	// TODO we also want to parse application/xml as XHTML if it has
+	// appropriate doctype
+	switch mediatype {
+	case "text/html", "application/xhtml+xml":
+	default:
+		return nil
+	}
+
 	doc, err := goquery.NewDocumentFromReader(bytes.NewBuffer(resp.Body))
 	if err != nil {
 		return err
 	}
 	if href, found := doc.Find("base[href]").Attr("href"); found {
-		baseURL, err := resp.Request.URL.Parse(href)
+		u, err := urlParser.ParseRef(resp.Request.URL.String(), href)
 		if err == nil {
-			resp.Request.baseURL = baseURL
+			baseURL, err := url.Parse(u.Href(false))
+			if err == nil {
+				resp.Request.baseURL = baseURL
+			}
 		}
+
 	}
-	for _, cc := range c.htmlCallbacks {
+	for _, cc := range htmlCallbacks {
+		if !cc.active.Load() {
+			continue
+		}
 		i := 0
 		doc.Find(cc.Selector).Each(func(_ int, s *goquery.Selection) {
 			for _, n := range s.Nodes {
@@ -1102,12 +1256,22 @@ func (c *Collector) handleOnHTML(resp *Response) error {
 }
 
 func (c *Collector) handleOnXML(resp *Response) error {
-	if len(c.xmlCallbacks) == 0 {
+	c.lock.RLock()
+	xmlCallbacks := slices.Clone(c.xmlCallbacks)
+	c.lock.RUnlock()
+
+	if len(xmlCallbacks) == 0 {
 		return nil
 	}
 	contentType := strings.ToLower(resp.Headers.Get("Content-Type"))
+	// Parse the media type without parameters (e.g. charset)
+	mediatype, _, _ := strings.Cut(contentType, ";")
+	mediatype = strings.TrimSpace(mediatype)
 	isXMLFile := strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".xml") || strings.HasSuffix(strings.ToLower(resp.Request.URL.Path), ".xml.gz")
-	if !strings.Contains(contentType, "html") && (!strings.Contains(contentType, "xml") && !isXMLFile) {
+	// Check for actual XML media types: text/xml, application/xml, or *+xml (e.g. application/rss+xml).
+	// Do NOT match types that merely contain "xml" in the name (e.g. .xlsx MIME types).
+	isXMLContent := mediatype == "text/xml" || mediatype == "application/xml" || strings.HasSuffix(mediatype, "+xml")
+	if !strings.Contains(contentType, "html") && !isXMLContent && !isXMLFile {
 		return nil
 	}
 
@@ -1128,9 +1292,13 @@ func (c *Collector) handleOnXML(resp *Response) error {
 			}
 		}
 
-		for _, cc := range c.xmlCallbacks {
-			for _, n := range htmlquery.Find(doc, cc.Query) {
+		for _, cc := range xmlCallbacks {
+			if !cc.active.Load() {
+				continue
+			}
+			for i, n := range htmlquery.Find(doc, cc.Query) {
 				e := NewXMLElementFromHTMLNode(resp, n)
+				e.Index = i
 				if c.debugger != nil {
 					c.debugger.Event(createEvent("xml", resp.Request.ID, c.ID, map[string]string{
 						"selector": cc.Query,
@@ -1140,13 +1308,16 @@ func (c *Collector) handleOnXML(resp *Response) error {
 				cc.Function(e)
 			}
 		}
-	} else if strings.Contains(contentType, "xml") || isXMLFile {
+	} else if isXMLContent || isXMLFile {
 		doc, err := xmlquery.Parse(bytes.NewBuffer(resp.Body))
 		if err != nil {
 			return err
 		}
 
-		for _, cc := range c.xmlCallbacks {
+		for _, cc := range xmlCallbacks {
+			if !cc.active.Load() {
+				continue
+			}
 			xmlquery.FindEach(doc, cc.Query, func(i int, n *xmlquery.Node) {
 				e := NewXMLElementFromXMLNode(resp, n)
 				if c.debugger != nil {
@@ -1163,10 +1334,10 @@ func (c *Collector) handleOnXML(resp *Response) error {
 }
 
 func (c *Collector) handleOnError(response *Response, err error, request *Request, ctx *Context) error {
-	if err == nil && (c.ParseHTTPErrorResponse || response.StatusCode < 203) {
+	if err == nil && (c.ParseHTTPErrorResponse || response.StatusCode < 300) {
 		return nil
 	}
-	if err == nil && response.StatusCode >= 203 {
+	if err == nil && response.StatusCode >= 300 {
 		err = errors.New(http.StatusText(response.StatusCode))
 	}
 	if response == nil {
@@ -1193,6 +1364,21 @@ func (c *Collector) handleOnError(response *Response, err error, request *Reques
 	return err
 }
 
+func (c *Collector) cleanupCallbacks() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	// Clean HTML callbacks
+	c.htmlCallbacks = slices.DeleteFunc(c.htmlCallbacks, func(cc *htmlCallbackContainer) bool {
+		return !cc.active.Load()
+	})
+
+	// Clean XML callbacks
+	c.xmlCallbacks = slices.DeleteFunc(c.xmlCallbacks, func(cc *xmlCallbackContainer) bool {
+		return !cc.active.Load()
+	})
+}
+
 func (c *Collector) handleOnScraped(r *Response) {
 	if c.debugger != nil {
 		c.debugger.Event(createEvent("scraped", r.Request.ID, c.ID, map[string]string{
@@ -1202,6 +1388,9 @@ func (c *Collector) handleOnScraped(r *Response) {
 	for _, f := range c.scrapedCallbacks {
 		f(r)
 	}
+
+	// Cleanup inactive callbacks after processing each response
+	c.cleanupCallbacks()
 }
 
 // Limit adds a new LimitRule to the collector
@@ -1253,17 +1442,20 @@ func (c *Collector) Clone() *Collector {
 		AllowedDomains:         c.AllowedDomains,
 		AllowURLRevisit:        c.AllowURLRevisit,
 		CacheDir:               c.CacheDir,
+		CacheExpiration:        c.CacheExpiration,
 		DetectCharset:          c.DetectCharset,
 		DisallowedDomains:      c.DisallowedDomains,
 		ID:                     atomic.AddUint32(&collectorCounter, 1),
 		IgnoreRobotsTxt:        c.IgnoreRobotsTxt,
 		MaxBodySize:            c.MaxBodySize,
 		MaxDepth:               c.MaxDepth,
+		MaxRequests:            c.MaxRequests,
 		DisallowedURLFilters:   c.DisallowedURLFilters,
 		URLFilters:             c.URLFilters,
 		CheckHead:              c.CheckHead,
 		ParseHTTPErrorResponse: c.ParseHTTPErrorResponse,
 		UserAgent:              c.UserAgent,
+		Headers:                c.Headers,
 		TraceHTTP:              c.TraceHTTP,
 		Context:                c.Context,
 		store:                  c.store,
@@ -1285,8 +1477,53 @@ func (c *Collector) Clone() *Collector {
 
 func (c *Collector) checkRedirectFunc() func(req *http.Request, via []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
-		if !c.isDomainAllowed(req.URL.Hostname()) {
-			return fmt.Errorf("Not following redirect to %s because its not in AllowedDomains", req.URL.Host)
+		if err := c.checkFilters(req.URL.String(), req.URL.Hostname()); err != nil {
+			return fmt.Errorf("Not following redirect to %q: %w", req.URL, err)
+		}
+
+		// Page may set cookies and respond with a redirect to itself.
+		// Some example of such redirect "cycles":
+		//
+		// example.com -(set cookie)-> example.com
+		// example.com -> auth.example.com -(set cookie)-> example.com
+		// www.example.com -> example.com -(set cookie)-> example.com
+		//
+		// We must not return "already visited" error in such cases.
+		// So ignore redirect cycles when checking for URL revisit.
+		redirectCycle := false
+		normalizedURL := normalizeURL(req.URL.String())
+		for _, viaReq := range via {
+			viaURL := normalizeURL(viaReq.URL.String())
+			if viaURL == normalizedURL {
+				redirectCycle = true
+				break
+			}
+		}
+
+		if !c.AllowURLRevisit && !redirectCycle {
+			var body io.ReadCloser
+			if req.GetBody != nil {
+				var err error
+				body, err = req.GetBody()
+				if err != nil {
+					return err
+				}
+				defer body.Close()
+			}
+			uHash := requestHash(req.URL.String(), body)
+			visited, err := c.store.IsVisited(uHash)
+			if err != nil {
+				return err
+			}
+			if visited {
+				if checkRevisit, ok := req.Context().Value(CheckRevisitKey).(bool); !ok || checkRevisit {
+					return &AlreadyVisitedError{req.URL}
+				}
+			}
+			err = c.store.Visited(uHash)
+			if err != nil {
+				return err
+			}
 		}
 
 		if c.redirectHandler != nil {
@@ -1311,10 +1548,10 @@ func (c *Collector) checkRedirectFunc() func(req *http.Request, via []*http.Requ
 
 func (c *Collector) parseSettingsFromEnv() {
 	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "COLLY_") {
+		if !strings.HasPrefix(e, envVariablePrefix) {
 			continue
 		}
-		pair := strings.SplitN(e[6:], "=", 2)
+		pair := strings.SplitN(e[len(envVariablePrefix):], "=", 2)
 		if f, ok := envMap[pair[0]]; ok {
 			f(c, pair[1])
 		} else {
@@ -1324,14 +1561,8 @@ func (c *Collector) parseSettingsFromEnv() {
 }
 
 func (c *Collector) checkHasVisited(URL string, requestData map[string]string) (bool, error) {
-	h := fnv.New64a()
-	h.Write([]byte(URL))
-
-	if requestData != nil {
-		h.Write(streamToByte(createFormReader(requestData)))
-	}
-
-	return c.store.IsVisited(h.Sum64())
+	hash := requestHash(URL, createFormReader(requestData))
+	return c.store.IsVisited(hash)
 }
 
 // SanitizeFileName replaces dangerous characters in a string
@@ -1366,13 +1597,33 @@ func createMultipartReader(boundary string, data map[string][]byte) io.Reader {
 	buffer.WriteString("Content-type: multipart/form-data; boundary=" + boundary + "\n\n")
 	for contentType, content := range data {
 		buffer.WriteString(dashBoundary + "\n")
-		buffer.WriteString("Content-Disposition: form-data; name=" + contentType + "\n")
+		buffer.WriteString("Content-Disposition: form-data; name=\"" + escapeMultipartFieldName(contentType) + "\"\n")
 		buffer.WriteString(fmt.Sprintf("Content-Length: %d \n\n", len(content)))
 		buffer.Write(content)
 		buffer.WriteString("\n")
 	}
 	buffer.WriteString(dashBoundary + "--\n\n")
-	return buffer
+	return bytes.NewReader(buffer.Bytes())
+
+}
+
+// multipartFieldNameEscaper escapes a field name for use in a
+// Content-Disposition header, following RFC 7578 section 4.2:
+// backslash and double quote are backslash-escaped, and CR / LF are
+// percent-encoded so a field name cannot inject header lines.
+//
+// strings.NewReplacer operates on the raw byte sequence, preserving
+// invalid UTF-8 bytes that a range loop over the string would silently
+// replace with U+FFFD.
+var multipartFieldNameEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	"\r", "%0D",
+	"\n", "%0A",
+)
+
+func escapeMultipartFieldName(s string) string {
+	return multipartFieldNameEscaper.Replace(s)
 }
 
 // randomBoundary was borrowed from
@@ -1443,15 +1694,21 @@ func isMatchingFilter(fs []*regexp.Regexp, d []byte) bool {
 	return false
 }
 
-func streamToByte(r io.Reader) []byte {
-	buf := new(bytes.Buffer)
-	buf.ReadFrom(r)
-
-	if strReader, k := r.(*strings.Reader); k {
-		strReader.Seek(0, 0)
-	} else if bReader, kb := r.(*bytes.Reader); kb {
-		bReader.Seek(0, 0)
+func normalizeURL(u string) string {
+	parsed, err := urlParser.Parse(u)
+	if err != nil {
+		return u
 	}
+	return parsed.String()
+}
 
-	return buf.Bytes()
+func requestHash(url string, body io.Reader) uint64 {
+	h := fnv.New64a()
+	// reparse the url to fix ambiguities such as
+	// "http://example.com" vs "http://example.com/"
+	io.WriteString(h, normalizeURL(url))
+	if body != nil {
+		io.Copy(h, body)
+	}
+	return h.Sum64()
 }
